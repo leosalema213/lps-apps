@@ -1,0 +1,74 @@
+name: Preview Windows
+
+on:
+  push:
+    branches: [main]
+    paths: [package.json, package-lock.json, .github/workflows/preview.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lps-hub-preview
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'leosalema213/lps-apps' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 40
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - id: version
+        shell: pwsh
+        run: |
+          $v = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($v -notmatch '^\d+\.\d+\.\d+-preview\.[1-9]\d*$') { throw 'Versão não é um preview válido.' }
+          "version=$v" >> $env:GITHUB_OUTPUT
+      - run: npm ci
+      - name: Testes focados
+        run: npm run test:releases
+      - name: Build, ASAR, abertura isolada e SHA-256
+        run: npm run preview:ci
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-${{ github.run_id }}
+          path: |
+            release/${{ steps.version.outputs.version }}/LPS-Hub-Instalar.exe
+            release/${{ steps.version.outputs.version }}/LPS-Hub-Instalar.exe.sha256
+            release/${{ steps.version.outputs.version }}/build-report.json
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: build
+    runs-on: windows-2025
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: preview-${{ github.run_id }}
+          path: preview
+      - name: Publicar prévia sem substituir versões existentes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+          TARGET_COMMIT: ${{ github.sha }}
+        run: |
+          $tag = "v$env:VERSION"
+          gh release view $tag --repo $env:GH_REPO 2>$null
+          if ($LASTEXITCODE -eq 0) { throw "A Release $tag já existe; ela não será substituída." }
+          gh release create $tag preview/LPS-Hub-Instalar.exe preview/LPS-Hub-Instalar.exe.sha256 preview/build-report.json --repo $env:GH_REPO --target $env:TARGET_COMMIT --prerelease --title "LPS Hub $env:VERSION" --notes "Prévia para testes. Instalação e atualização dos aplicativos do catálogo ainda estão em desenvolvimento."
+          if ($LASTEXITCODE -ne 0) { throw 'Não foi possível criar a pre-release.' }
